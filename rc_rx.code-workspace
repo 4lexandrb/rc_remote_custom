@@ -1,0 +1,16 @@
+{
+	"folders": [
+		{
+			"path": "rc_rx"
+		},
+		{
+			"path": "rc_tx"
+		},
+		{
+			"path": "../PlatformIO/Projects/test"
+		}
+	],
+	"settings": {
+		"powershell.cwd": "rc_rx"
+	}
+}
