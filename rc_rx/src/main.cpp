@@ -40,12 +40,14 @@ struct __attribute__((packed)) ControlPacket {
 
 constexpr int DEFAULT_MAX_SPEED = 770;     // 77%
 constexpr int DEFAULT_SPEED_TRIM = 0;
+constexpr int DEFAULT_THROTTLE_DEADZONE = 500;  // 50%
 constexpr int DEFAULT_MAX_STEERING = 530;  // 53%
 constexpr int DEFAULT_ANGLE_TRIM = -225;
 
 struct ControlSettings {
   int maxSpeed = DEFAULT_MAX_SPEED;
   int speedTrim = DEFAULT_SPEED_TRIM;
+  int throttleDeadzone = DEFAULT_THROTTLE_DEADZONE;
   int maxSteering = DEFAULT_MAX_STEERING;
   int angleTrim = DEFAULT_ANGLE_TRIM;
 };
@@ -64,6 +66,11 @@ int16_t currentSteering = 0;
 bool hasActiveCommand = false;
 bool preferencesReady = false;
 bool startupError = false;
+bool wifiReady = false;
+bool receiverReady = false;
+bool serialWasConnected = false;
+const char* fatalError = nullptr;
+const char* warning = nullptr;
 
 void setServo(int16_t steering);
 void setMotor(int16_t throttle);
@@ -81,184 +88,465 @@ const char CONTROL_PAGE[] PROGMEM = R"HTML(
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
   <title>RC RX Control</title>
   <style>
-    :root{color-scheme:dark;--bg:#10151d;--panel:#1b2430;--line:#344253;--text:#edf3fa;--muted:#9aabbd;--accent:#56c2ff;--danger:#ff6868}
+    :root{color-scheme:dark;--bg:#10151d;--panel:#1b2430;--line:#344253;--text:#edf3fa;--muted:#9aabbd;--accent:#56c2ff;--rev:#ffb454;--danger:#ff6868;--knob:#2c3e52}
     *{box-sizing:border-box}
-    body{margin:0;background:var(--bg);color:var(--text);font:16px system-ui,sans-serif}
-    main{max-width:760px;margin:auto;padding:24px 16px 40px}
-    h1{font-size:1.55rem;margin:0 0 4px}
-    h2{font-size:1.1rem;margin:0 0 18px}
-    .sub,.hint{color:var(--muted);font-size:.9rem}
-    .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;margin-top:18px}
-    .status{display:flex;align-items:center;justify-content:space-between;gap:12px}
-    #mode{font-size:1.4rem;font-weight:750}
-    #connection{color:#8ce6a1}
+    html,body{height:100%;margin:0;overflow:hidden;overscroll-behavior:none}
+    body{position:fixed;inset:0;display:flex;flex-direction:column;background:var(--bg);color:var(--text);font:16px system-ui,sans-serif;touch-action:manipulation;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+    header{display:flex;align-items:center;gap:10px;padding:max(8px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) 4px max(12px,env(safe-area-inset-left))}
+    .status{flex:1;min-width:0;display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 16px}
+    #modeName{font-weight:750;font-size:1.05rem}
+    #readout{color:var(--muted);font-size:.9rem;font-variant-numeric:tabular-nums}
+    #connection{color:#8ce6a1;font-size:.9rem}
     #connection.offline{color:var(--danger)}
-    .controls{display:grid;grid-template-columns:repeat(3,minmax(72px,1fr));gap:10px;max-width:360px;margin:20px auto 8px;touch-action:none}
-    button{font:inherit;color:var(--text);background:#263444;border:1px solid #46596f;border-radius:12px;padding:17px 10px;cursor:pointer;user-select:none;-webkit-user-select:none;touch-action:none}
-    button:active,button.active{background:#17628a;border-color:var(--accent)}
-    button.stop{background:#512d34;border-color:#80515a}
-    .empty{visibility:hidden}
-    .settings{display:grid;grid-template-columns:1fr auto;align-items:center;gap:8px 16px}
+    button{font:inherit;color:var(--text);background:#263444;border:1px solid #46596f;border-radius:12px;cursor:pointer}
+    button:active{background:#17628a}
+    .iconbtn{flex:none;width:48px;height:48px;padding:0;font-size:1.45rem;line-height:1}
+    #hand[aria-pressed=true]{background:#17628a;border-color:var(--accent)}
+    #hand span{display:inline-block}
+    #hand[aria-pressed=true] span{transform:scaleX(-1)}
+
+    .pad{flex:1;min-height:0;display:none;gap:20px;padding:8px max(16px,env(safe-area-inset-right)) max(14px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}
+    .pad.shown{display:flex}
+    body.lefty .pad.mirror{flex-direction:row-reverse}
+    .side{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;align-items:center;gap:8px}
+    .side.center{justify-content:center}
+    .cap{flex:none;color:var(--muted);font-size:.78rem;letter-spacing:.08em;text-transform:uppercase}
+    .cap b{color:var(--text);font-variant-numeric:tabular-nums}
+
+    .track{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:22px;touch-action:none}
+    .track.v{flex:1;min-height:0;width:min(120px,22vw)}
+    .track.h{width:100%;max-width:560px;height:min(120px,26vh)}
+    .rail{position:absolute;pointer-events:none}
+    .v .rail{inset:34px 0}
+    .h .rail{inset:0 34px}
+    .mid{position:absolute;background:var(--line)}
+    .v .mid{left:12%;right:12%;top:50%;height:2px;margin-top:-1px}
+    .h .mid{top:12%;bottom:12%;left:50%;width:2px;margin-left:-1px}
+    .fill{position:absolute;background:rgba(86,194,255,.35);border-radius:6px}
+    .fill.neg{background:rgba(255,180,84,.35)}
+    .v .fill{left:22%;right:22%}
+    .h .fill{top:22%;bottom:22%}
+    .knob{position:absolute;background:var(--knob);border:2px solid var(--accent);border-radius:16px;transform:translate(-50%,-50%);box-shadow:0 4px 14px rgba(0,0,0,.45)}
+    .knob.neg{border-color:var(--rev)}
+    .v .knob{left:50%;width:86%;height:60px}
+    .h .knob{top:50%;width:60px;height:86%}
+
+    .stick,.wheel{position:relative;flex:none;width:min(100%,calc(100vh - 140px));width:min(100%,calc(100dvh - 140px));aspect-ratio:1/1;margin:auto;border-radius:50%;touch-action:none}
+    .stick{background:radial-gradient(circle,#223041 0 58%,var(--panel) 59%);border:1px solid var(--line)}
+    .stick::before,.stick::after{content:"";position:absolute;background:var(--line)}
+    .stick::before{left:50%;top:8%;bottom:8%;width:2px;margin-left:-1px}
+    .stick::after{top:50%;left:8%;right:8%;height:2px;margin-top:-1px}
+    .nub{position:absolute;z-index:1;left:33%;top:33%;width:34%;height:34%;border-radius:50%;background:var(--knob);border:2px solid var(--accent);box-shadow:0 4px 14px rgba(0,0,0,.45);pointer-events:none}
+    .wheel{border:16px solid #2c3e52;background:radial-gradient(circle,#2c3e52 0 16%,transparent 17%)}
+    .wheel::before{content:"";position:absolute;top:-19px;left:50%;width:14px;height:22px;margin-left:-7px;background:var(--accent);border-radius:4px}
+    .wheel::after{content:"";position:absolute;top:50%;left:0;right:0;height:12%;transform:translateY(-50%);background:#2c3e52}
+
+    .pedals{flex:1;min-height:0;width:100%;max-width:380px;display:flex;gap:14px}
+    body.lefty .pedals{flex-direction:row-reverse}
+    .pedal{position:relative;flex:1;overflow:hidden;display:flex;align-items:flex-end;justify-content:center;padding-bottom:16px;background:var(--panel);border:1px solid var(--line);border-radius:20px;font-weight:750;letter-spacing:.08em;touch-action:none}
+    .pedal.gas{flex:1.4}
+    .pedal.on{border-color:var(--accent)}
+    .pedal.rev.on{border-color:var(--rev)}
+    .pfill{position:absolute;left:0;right:0;bottom:0;height:0;background:rgba(86,194,255,.35)}
+    .rev .pfill{background:rgba(255,180,84,.35)}
+    .pedal span{position:relative}
+
+    .overlay{position:fixed;inset:0;z-index:10;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(5,8,12,.72)}
+    .overlay[hidden]{display:none}
+    .sheet{width:min(580px,100%);max-height:100%;overflow:auto;padding:16px 18px 18px;background:var(--panel);border:1px solid var(--line);border-radius:16px;touch-action:pan-y}
+    .sheethead{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+    .sheethead h2{margin:0;font-size:1.15rem}
+    .modes{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+    .modes button{display:flex;flex-direction:column;gap:4px;min-height:70px;padding:12px;text-align:left}
+    .modes button span{color:var(--muted);font-size:.85rem}
+    .modes button.current{background:#17405a;border-color:var(--accent)}
+    .modes .wide{grid-column:1/-1}
+    .settings{display:grid;grid-template-columns:1fr auto;align-items:center;gap:6px 16px}
     .settings label{font-weight:600}
     .settings output{color:var(--accent);font-variant-numeric:tabular-nums}
-    input[type=range]{grid-column:1/3;width:100%;margin:0 0 10px;accent-color:var(--accent)}
-    #save{width:100%;margin-top:12px;background:#17628a;border-color:var(--accent);touch-action:manipulation}
-    #save:disabled{opacity:.55}
-    @media(max-width:420px){main{padding:18px 12px}.panel{padding:16px}}
+    input[type=range]{grid-column:1/3;width:100%;margin:0 0 12px;accent-color:var(--accent)}
+    .row{display:flex;gap:10px;margin-top:8px}
+    .row button{flex:1;padding:14px 8px}
+    .primary{background:#17628a;border-color:var(--accent)}
+    button:disabled{opacity:.55}
+    .hint{color:var(--muted);font-size:.9rem;min-height:1.2em;margin-top:8px}
   </style>
 </head>
 <body>
-<main>
-  <h1>RC Receiver Test</h1>
-  <div class="sub">Connect to the receiver's Wi-Fi, then hold a direction to run.</div>
-  <section class="panel status" aria-live="polite">
-    <div><div class="sub">CAR MODE</div><div id="mode">STOP</div></div>
-    <div id="connection">Connected</div>
-  </section>
-  <section class="panel">
-    <h2>Drive controls</h2>
-    <div class="hint">Hold a button or use W/A/S/D or the arrow keys. Release to stop.</div>
-    <div class="controls">
-      <span class="empty"></span><button data-key="fwd" aria-label="Forward">▲<br>FWD</button><span class="empty"></span>
-      <button data-key="left" aria-label="Left">◀<br>LEFT</button><button class="stop" id="stop">STOP</button><button data-key="right" aria-label="Right">▶<br>RIGHT</button>
-      <span class="empty"></span><button data-key="bwd" aria-label="Backward">▼<br>BWD</button><span class="empty"></span>
+<header>
+  <div class="status" aria-live="polite">
+    <span id="modeName"></span>
+    <span id="readout">THR 0% · STR 0%</span>
+    <span id="connection">Connecting...</span>
+  </div>
+  <button id="hand" class="iconbtn" aria-pressed="false" aria-label="Left-hand layout" title="Left-hand layout"><span>✋</span></button>
+  <button id="menuBtn" class="iconbtn" aria-label="Menu" title="Menu">☰</button>
+</header>
+
+<section class="pad mirror" data-mode="1">
+  <div class="side">
+    <div class="cap">Speed limit <b id="limitValue"></b></div>
+    <div class="track v" id="m1Limit"></div>
+  </div>
+  <div class="side">
+    <div class="cap">Drive</div>
+    <div class="stick" id="m1Stick"></div>
+  </div>
+</section>
+
+<section class="pad mirror" data-mode="2">
+  <div class="side">
+    <div class="cap">Throttle</div>
+    <div class="track v" id="m2Thr"></div>
+  </div>
+  <div class="side center">
+    <div class="cap">Steering</div>
+    <div class="track h" id="m2Steer"></div>
+  </div>
+</section>
+
+<section class="pad" data-mode="3">
+  <div class="side">
+    <div class="cap">Left track</div>
+    <div class="track v" id="m3L"></div>
+  </div>
+  <div class="side">
+    <div class="cap">Right track</div>
+    <div class="track v" id="m3R"></div>
+  </div>
+</section>
+
+<section class="pad mirror" data-mode="4">
+  <div class="side">
+    <div class="cap">Steering wheel</div>
+    <div class="wheel" id="m4Wheel"></div>
+  </div>
+  <div class="side">
+    <div class="cap">Pedals · press higher for more</div>
+    <div class="pedals">
+      <div class="pedal rev" id="m4Rev"><span>REV</span></div>
+      <div class="pedal gas" id="m4Gas"><span>GAS</span></div>
     </div>
-  </section>
-  <section class="panel">
-    <h2>Trim and maximums</h2>
+  </div>
+</section>
+
+<div class="overlay" id="menu" hidden>
+  <div class="sheet">
+    <div class="sheethead"><h2>Control mode</h2><button class="iconbtn" data-close aria-label="Close">✕</button></div>
+    <div class="modes">
+      <button data-pick="1"><b>1 · Joystick</b><span>Speed limit slider + joystick</span></button>
+      <button data-pick="2"><b>2 · Sliders</b><span>Throttle slider + steering slider</span></button>
+      <button data-pick="3"><b>3 · Tank</b><span>Left and right throttle sliders</span></button>
+      <button data-pick="4"><b>4 · Wheel &amp; pedals</b><span>Turn the wheel, press GAS or REV</span></button>
+      <button class="wide" id="openParams"><b>⚙ Parameters</b><span>Trim and maximum speed and steering</span></button>
+      <button class="wide" id="fullscreen" hidden><b>⛶ Full screen</b><span>Hide the browser bars</span></button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="params" hidden>
+  <div class="sheet">
+    <div class="sheethead"><h2>Parameters</h2><button class="iconbtn" data-close aria-label="Close">✕</button></div>
     <div class="settings">
       <label for="maxSpeed">Maximum speed</label><output id="maxSpeedValue"></output>
       <input id="maxSpeed" type="range" min="0" max="1000" step="10">
       <label for="speedTrim">Speed trim</label><output id="speedTrimValue"></output>
       <input id="speedTrim" type="range" min="-250" max="250" step="5">
+      <label for="throttleDeadzone">Throttle deadzone</label><output id="throttleDeadzoneValue"></output>
+      <input id="throttleDeadzone" type="range" min="0" max="900" step="10">
       <label for="maxSteering">Maximum steering angle</label><output id="maxSteeringValue"></output>
       <input id="maxSteering" type="range" min="0" max="1000" step="10">
       <label for="angleTrim">Angle trim</label><output id="angleTrimValue"></output>
       <input id="angleTrim" type="range" min="-500" max="500" step="5">
     </div>
-    <button id="save">Apply and save settings</button>
+    <div class="row">
+      <button id="paramsBack">◀ Back</button>
+      <button id="defaults">Defaults</button>
+      <button id="save" class="primary">Save</button>
+    </div>
     <div id="saveStatus" class="hint" role="status"></div>
-  </section>
-</main>
+  </div>
+</div>
+
 <script>
-  const held = new Set();
-  const buttons = [...document.querySelectorAll('[data-key]')];
-  const connection = document.getElementById('connection');
-  let lastMode = '';
+  const $ = id => document.getElementById(id);
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const DEAD = 60;
+  function deadzone(v) {
+    const a = Math.abs(v);
+    return a < DEAD ? 0 : Math.sign(v) * Math.round((Math.min(a, 1000) - DEAD) * 1000 / (1000 - DEAD));
+  }
+  const controls = [];
+
+  // Tracks one finger per control so several controls work at once (multi-touch).
+  function bind(el, onMove, onRelease) {
+    let pid = null;
+    el.addEventListener('pointerdown', e => {
+      if (pid !== null) return;
+      e.preventDefault();
+      pid = e.pointerId;
+      el.setPointerCapture(pid);
+      onMove(e, true);
+    });
+    el.addEventListener('pointermove', e => { if (e.pointerId === pid) onMove(e, false); });
+    const end = e => { if (e.pointerId === pid) { pid = null; onRelease(); } };
+    for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) el.addEventListener(t, end);
+    return () => {
+      if (pid === null) return;
+      const id = pid;
+      pid = null;
+      try { el.releasePointerCapture(id); } catch (_) {}
+    };
+  }
+
+  // Slider: centered ones go -1000..1000 and spring back to 0; others go 0..1000 and stay put.
+  function makeSlider(id, {vertical = true, centered = true, value = 0, onInput} = {}) {
+    const el = $(id);
+    el.innerHTML = '<div class="rail">' + (centered ? '<div class="mid"></div>' : '') +
+      '<div class="fill"></div><div class="knob"></div></div>';
+    const rail = el.firstChild, fill = rail.querySelector('.fill'), knob = rail.querySelector('.knob');
+    const s = {value};
+    function render() {
+      const f = centered ? (s.value + 1000) / 2000 : s.value / 1000;
+      const lo = centered ? Math.min(f, .5) : 0, hi = centered ? Math.max(f, .5) : f;
+      if (vertical) {
+        knob.style.top = (1 - f) * 100 + '%';
+        fill.style.top = (1 - hi) * 100 + '%';
+        fill.style.height = (hi - lo) * 100 + '%';
+      } else {
+        knob.style.left = f * 100 + '%';
+        fill.style.left = lo * 100 + '%';
+        fill.style.width = (hi - lo) * 100 + '%';
+      }
+      knob.classList.toggle('neg', s.value < 0);
+      fill.classList.toggle('neg', s.value < 0);
+      if (onInput) onInput(s.value);
+    }
+    const cancel = bind(el, e => {
+      const r = rail.getBoundingClientRect();
+      const f = clamp(vertical ? 1 - (e.clientY - r.top) / r.height : (e.clientX - r.left) / r.width, 0, 1);
+      s.value = centered ? deadzone(f * 2000 - 1000) : Math.round(f * 100) * 10;
+      render();
+    }, () => { if (centered) { s.value = 0; render(); } });
+    s.reset = () => { cancel(); if (centered) s.value = 0; render(); };
+    render();
+    controls.push(s);
+    return s;
+  }
+
+  function makeStick(id) {
+    const el = $(id);
+    el.innerHTML = '<div class="nub"></div>';
+    const nub = el.firstChild;
+    const s = {x: 0, y: 0};
+    let nx = 0, ny = 0;
+    const radius = () => Math.max(1, (el.clientWidth - nub.offsetWidth) / 2);
+    const render = () => { const r = radius(); nub.style.transform = `translate(${nx * r}px,${ny * r}px)`; };
+    const cancel = bind(el, e => {
+      const b = el.getBoundingClientRect(), r = radius();
+      let dx = (e.clientX - (b.left + b.width / 2)) / r, dy = (e.clientY - (b.top + b.height / 2)) / r;
+      const len = Math.hypot(dx, dy);
+      if (len > 1) { dx /= len; dy /= len; }
+      nx = dx; ny = dy;
+      s.x = deadzone(dx * 1000);
+      s.y = deadzone(-dy * 1000);
+      render();
+    }, () => s.reset());
+    s.reset = () => { cancel(); nx = ny = 0; s.x = s.y = 0; render(); };
+    controls.push(s);
+    return s;
+  }
+
+  function makeWheel(id) {
+    const el = $(id), MAX = 135;
+    const s = {value: 0};
+    let angle = 0, last = 0;
+    const render = () => { el.style.transform = `rotate(${angle}deg)`; s.value = deadzone(angle / MAX * 1000); };
+    const fingerAngle = e => {
+      const b = el.getBoundingClientRect();
+      return Math.atan2(e.clientY - (b.top + b.height / 2), e.clientX - (b.left + b.width / 2)) * 180 / Math.PI;
+    };
+    const cancel = bind(el, (e, start) => {
+      const a = fingerAngle(e);
+      if (!start) {
+        let d = a - last;
+        if (d > 180) d -= 360;
+        if (d < -180) d += 360;
+        angle = clamp(angle + d, -MAX, MAX);
+      }
+      last = a;
+      render();
+    }, () => { angle = 0; render(); });
+    s.reset = () => { cancel(); angle = 0; render(); };
+    controls.push(s);
+    return s;
+  }
+
+  function makePedal(id) {
+    const el = $(id);
+    el.insertAdjacentHTML('afterbegin', '<div class="pfill"></div>');
+    const fill = el.firstChild;
+    const s = {value: 0};
+    const render = () => { fill.style.height = s.value / 10 + '%'; el.classList.toggle('on', s.value > 0); };
+    const cancel = bind(el, e => {
+      const b = el.getBoundingClientRect();
+      s.value = Math.round(300 + 700 * clamp(1 - (e.clientY - b.top) / b.height, 0, 1));
+      render();
+    }, () => { s.value = 0; render(); });
+    s.reset = () => { cancel(); s.value = 0; render(); };
+    controls.push(s);
+    return s;
+  }
+
+  const storedLimit = Number(localStorage.getItem('rcLimit'));
+  const limit = makeSlider('m1Limit', {
+    centered: false,
+    value: localStorage.getItem('rcLimit') !== null && storedLimit >= 0 && storedLimit <= 1000 ? storedLimit : 500,
+    onInput: v => { $('limitValue').textContent = v / 10 + '%'; localStorage.setItem('rcLimit', v); }
+  });
+  const stick = makeStick('m1Stick');
+  const thr = makeSlider('m2Thr');
+  const steer = makeSlider('m2Steer', {vertical: false});
+  const tankL = makeSlider('m3L');
+  const tankR = makeSlider('m3R');
+  const wheel = makeWheel('m4Wheel');
+  const rev = makePedal('m4Rev');
+  const gas = makePedal('m4Gas');
+
+  const MODE_NAMES = {1: 'Joystick', 2: 'Sliders', 3: 'Tank', 4: 'Wheel & pedals'};
+  let mode = Number(localStorage.getItem('rcMode'));
+  if (!MODE_NAMES[mode]) mode = 1;
+  const overlays = [...document.querySelectorAll('.overlay')];
+  const overlayOpen = () => overlays.some(o => !o.hidden);
+  const resetAll = () => { for (const c of controls) c.reset(); };
 
   function command() {
-    const throttle = held.has('fwd') === held.has('bwd') ? 0 : (held.has('fwd') ? 1000 : -1000);
-    const steering = held.has('left') === held.has('right') ? 0 : (held.has('left') ? -1000 : 1000);
-    const mode = [
-      throttle > 0 ? 'Forward' : (throttle < 0 ? 'Reverse' : ''),
-      steering < 0 ? 'Left' : (steering > 0 ? 'Right' : '')
-    ].filter(Boolean).join(' + ') || 'STOP';
-    if (mode !== lastMode) {
-      document.getElementById('mode').textContent = mode;
-      lastMode = mode;
+    if (overlayOpen()) return {t: 0, s: 0};
+    switch (mode) {
+      case 1: return {t: Math.round(stick.y * limit.value / 1000), s: stick.x};
+      case 2: return {t: thr.value, s: steer.value};
+      case 3: return {t: Math.round((tankL.value + tankR.value) / 2), s: clamp(tankL.value - tankR.value, -1000, 1000)};
+      default: return {t: gas.value - rev.value, s: wheel.value};
     }
-    return {throttle, steering};
   }
 
-  function refreshButtons() {
-    for (const button of buttons) button.classList.toggle('active', held.has(button.dataset.key));
-    document.getElementById('stop').classList.toggle('active', held.size === 0);
+  function setMode(m) {
+    mode = m;
+    localStorage.setItem('rcMode', m);
+    resetAll();
+    for (const p of document.querySelectorAll('.pad')) p.classList.toggle('shown', Number(p.dataset.mode) === m);
+    for (const b of document.querySelectorAll('[data-pick]')) b.classList.toggle('current', Number(b.dataset.pick) === m);
+    $('modeName').textContent = MODE_NAMES[m];
   }
 
-  function clearControls() {
-    held.clear();
-    refreshButtons();
+  function setLefty(on) {
+    document.body.classList.toggle('lefty', on);
+    $('hand').setAttribute('aria-pressed', on);
+    localStorage.setItem('rcLefty', on ? '1' : '0');
+    resetAll();
   }
 
-  for (const button of buttons) {
-    button.addEventListener('pointerdown', event => {
-      event.preventDefault();
-      button.setPointerCapture(event.pointerId);
-      held.add(button.dataset.key);
-      refreshButtons();
+  function openOverlay(id) {
+    resetAll();
+    for (const o of overlays) o.hidden = o.id !== id;
+  }
+  function closeOverlays() { for (const o of overlays) o.hidden = true; }
+
+  $('hand').addEventListener('click', () => setLefty(!document.body.classList.contains('lefty')));
+  $('menuBtn').addEventListener('click', () => openOverlay('menu'));
+  for (const b of document.querySelectorAll('[data-close]')) b.addEventListener('click', closeOverlays);
+  for (const o of overlays) o.addEventListener('click', e => { if (e.target === o) closeOverlays(); });
+  for (const b of document.querySelectorAll('[data-pick]')) {
+    b.addEventListener('click', () => { setMode(Number(b.dataset.pick)); closeOverlays(); });
+  }
+  $('openParams').addEventListener('click', () => { openOverlay('params'); loadSettings(); });
+  $('paramsBack').addEventListener('click', () => openOverlay('menu'));
+
+  const root = document.documentElement;
+  if (root.requestFullscreen) {
+    $('fullscreen').hidden = false;
+    $('fullscreen').addEventListener('click', () => {
+      if (document.fullscreenElement) document.exitFullscreen();
+      else root.requestFullscreen().catch(() => {});
+      closeOverlays();
     });
-    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-      button.addEventListener(type, () => {
-        held.delete(button.dataset.key);
-        refreshButtons();
-      });
-    }
   }
 
-  document.getElementById('stop').addEventListener('pointerdown', event => {
-    event.preventDefault();
-    clearControls();
-  });
-  document.getElementById('stop').addEventListener('click', clearControls);
-  window.addEventListener('blur', clearControls);
-  document.addEventListener('keydown', event => {
-    if (event.target.matches('input,button')) return;
-    const key = event.key.toLowerCase();
-    const map = {w:'fwd', arrowup:'fwd', s:'bwd', arrowdown:'bwd', a:'left', arrowleft:'left', d:'right', arrowright:'right'};
-    if (map[key]) {
-      event.preventDefault();
-      held.add(map[key]);
-      refreshButtons();
-    } else if (key === ' ') {
-      clearControls();
-    }
-  });
-  document.addEventListener('keyup', event => {
-    const key = event.key.toLowerCase();
-    const map = {w:'fwd', arrowup:'fwd', s:'bwd', arrowdown:'bwd', a:'left', arrowleft:'left', d:'right', arrowright:'right'};
-    if (map[key]) {
-      held.delete(map[key]);
-      refreshButtons();
-    }
-  });
+  window.addEventListener('blur', resetAll);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) resetAll(); });
+  document.addEventListener('contextmenu', e => e.preventDefault());
 
+  const connection = $('connection');
+  const pct = v => (v > 0 ? '+' : '') + Math.round(v / 10) + '%';
+  let lastReadout = '', busy = false;
   async function sendControl() {
-    const {throttle, steering} = command();
+    const {t, s} = command();
+    const readout = `THR ${pct(t)} · STR ${pct(s)}`;
+    if (readout !== lastReadout) { $('readout').textContent = readout; lastReadout = readout; }
+    if (busy) return;
+    busy = true;
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 400);
     try {
-      const response = await fetch(`/control?t=${throttle}&s=${steering}`, {cache:'no-store'});
+      const response = await fetch(`/control?t=${t}&s=${s}`, {cache: 'no-store', signal: abort.signal});
       if (!response.ok) throw new Error('HTTP ' + response.status);
       connection.textContent = 'Connected';
       connection.classList.remove('offline');
     } catch (error) {
       connection.textContent = 'Connection lost';
       connection.classList.add('offline');
+    } finally {
+      clearTimeout(timer);
+      busy = false;
     }
   }
   setInterval(sendControl, 80);
 
-  const rangeIds = ['maxSpeed', 'speedTrim', 'maxSteering', 'angleTrim'];
+  const rangeIds = ['maxSpeed', 'speedTrim', 'throttleDeadzone', 'maxSteering', 'angleTrim'];
+  let defaults = null;
   function updateLabels() {
     for (const id of rangeIds) {
-      const value = Number(document.getElementById(id).value);
-      const label = id.includes('Trim') ? `${value > 0 ? '+' : ''}${value}` : `${value / 10}%`;
-      document.getElementById(id + 'Value').textContent = label;
+      const value = Number($(id).value);
+      $(id + 'Value').textContent = id.includes('Trim') ? `${value > 0 ? '+' : ''}${value}` : `${value / 10}%`;
     }
   }
-  for (const id of rangeIds) document.getElementById(id).addEventListener('input', updateLabels);
+  for (const id of rangeIds) $(id).addEventListener('input', updateLabels);
 
   async function loadSettings() {
-    const response = await fetch('/settings', {cache:'no-store'});
-    if (!response.ok) throw new Error('Could not read settings');
-    const values = await response.json();
-    for (const id of rangeIds) document.getElementById(id).value = values[id];
-    updateLabels();
+    const status = $('saveStatus');
+    try {
+      const response = await fetch('/settings', {cache: 'no-store'});
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const values = await response.json();
+      defaults = values.defaults;
+      for (const id of rangeIds) $(id).value = values[id];
+      updateLabels();
+      status.textContent = '';
+    } catch (error) {
+      status.textContent = 'Could not load receiver settings.';
+    }
   }
-  loadSettings().catch(() => {
-    document.getElementById('saveStatus').textContent = 'Could not load receiver settings.';
+
+  $('defaults').addEventListener('click', () => {
+    if (!defaults) return;
+    for (const id of rangeIds) $(id).value = defaults[id];
+    updateLabels();
+    $('saveStatus').textContent = 'Defaults loaded. Press Save to apply them.';
   });
 
-  document.getElementById('save').addEventListener('click', async () => {
-    const save = document.getElementById('save');
-    const status = document.getElementById('saveStatus');
+  $('save').addEventListener('click', async () => {
+    const save = $('save'), status = $('saveStatus');
     save.disabled = true;
     status.textContent = 'Saving...';
     const data = new URLSearchParams();
-    for (const id of rangeIds) data.set(id, document.getElementById(id).value);
+    for (const id of rangeIds) data.set(id, $(id).value);
     try {
-      const response = await fetch('/settings', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:data});
+      const response = await fetch('/settings', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: data});
       if (!response.ok) throw new Error('HTTP ' + response.status);
       status.textContent = 'Settings applied and saved.';
     } catch (error) {
@@ -267,6 +555,10 @@ const char CONTROL_PAGE[] PROGMEM = R"HTML(
       save.disabled = false;
     }
   });
+
+  setLefty(localStorage.getItem('rcLefty') === '1');
+  setMode(mode);
+  window.addEventListener('resize', () => stick.reset());
 </script>
 </body>
 </html>
@@ -298,7 +590,62 @@ void onReceive(const esp_now_recv_info_t* recvInfo,
   applyControls();
 }
 
+// USB serial only talks when a serial monitor is open on the computer.
+// With nothing connected, nothing is written and nothing can block.
+void logLine(const char* message) {
+  if (Serial) {
+    Serial.println(message);
+  }
+}
+
+void printSerialInfo() {
+  Serial.println();
+  Serial.println("RC receiver");
+  if (fatalError != nullptr) {
+    Serial.print("ERROR: ");
+    Serial.println(fatalError);
+  }
+  if (warning != nullptr) {
+    Serial.print("Warning: ");
+    Serial.println(warning);
+  }
+  if (wifiReady) {
+    Serial.print("Receiver MAC: ");
+    Serial.println(WiFi.macAddress());
+    Serial.print("Wi-Fi network: ");
+    Serial.println(WIFI_AP_SSID);
+    Serial.print("Wi-Fi password: ");
+    Serial.println(WIFI_AP_PASSWORD);
+    Serial.print("Control page: http://");
+    Serial.println(WiFi.softAPIP());
+  }
+  if (receiverReady) {
+    Serial.println("Receiver ready");
+  }
+}
+
+// Prints the receiver info each time a serial monitor connects.
+void serviceSerial() {
+  const bool connected = static_cast<bool>(Serial);
+  if (connected && !serialWasConnected) {
+    printSerialInfo();
+  }
+  serialWasConnected = connected;
+}
+
+[[noreturn]] void haltWithError(const char* message) {
+  fatalError = message;
+  startupError = true;
+  logLine(message);
+  while (true) {
+    updateStatusLed();
+    serviceSerial();
+    delay(20);
+  }
+}
+
 void setup() {
+  Serial.setTxTimeoutMs(5);  // Never stall the car waiting on USB.
   Serial.begin(115200);
 
   onboardLed.begin();
@@ -324,12 +671,7 @@ void setup() {
     MOTOR_IN2_LEDC_CHANNEL
   );
   if (!servoPwmReady || !motorIn1PwmReady || !motorIn2PwmReady) {
-    Serial.println("Could not configure PWM outputs");
-    startupError = true;
-    while (true) {
-      updateStatusLed();
-      delay(20);
-    }
+    haltWithError("Could not configure PWM outputs");
   }
   stopCar();
 
@@ -337,29 +679,22 @@ void setup() {
   if (preferencesReady) {
     settings.maxSpeed = constrain(preferences.getInt("maxSpeed", DEFAULT_MAX_SPEED), 0, 1000);
     settings.speedTrim = constrain(preferences.getInt("speedTrim", DEFAULT_SPEED_TRIM), -250, 250);
+    settings.throttleDeadzone = constrain(preferences.getInt("throttleDz", DEFAULT_THROTTLE_DEADZONE), 0, 900);
     settings.maxSteering = constrain(preferences.getInt("maxSteering", DEFAULT_MAX_STEERING), 0, 1000);
     settings.angleTrim = constrain(preferences.getInt("angleTrim", DEFAULT_ANGLE_TRIM), -500, 500);
   } else {
-    Serial.println("Could not open settings storage; using defaults");
+    warning = "Could not open settings storage; using defaults";
+    logLine(warning);
   }
 
   WiFi.mode(WIFI_AP_STA);
   if (!WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASSWORD, 1)) {
-    Serial.println("Could not start the receiver Wi-Fi access point");
-    startupError = true;
-    while (true) {
-      updateStatusLed();
-      delay(20);
-    }
+    haltWithError("Could not start the receiver Wi-Fi access point");
   }
+  wifiReady = true;
 
   if (esp_now_init() != ESP_OK) {
-    Serial.println("ESP-NOW initialization failed");
-    startupError = true;
-    while (true) {
-      updateStatusLed();
-      delay(20);
-    }
+    haltWithError("ESP-NOW initialization failed");
   }
   esp_now_register_recv_cb(onReceive);
 
@@ -370,29 +705,29 @@ void setup() {
   server.on("/settings", HTTP_GET, []() {
     String response = "{\"maxSpeed\":" + String(settings.maxSpeed) +
       ",\"speedTrim\":" + String(settings.speedTrim) +
+      ",\"throttleDeadzone\":" + String(settings.throttleDeadzone) +
       ",\"maxSteering\":" + String(settings.maxSteering) +
-      ",\"angleTrim\":" + String(settings.angleTrim) + "}";
+      ",\"angleTrim\":" + String(settings.angleTrim) +
+      ",\"defaults\":{\"maxSpeed\":" + String(DEFAULT_MAX_SPEED) +
+      ",\"speedTrim\":" + String(DEFAULT_SPEED_TRIM) +
+      ",\"throttleDeadzone\":" + String(DEFAULT_THROTTLE_DEADZONE) +
+      ",\"maxSteering\":" + String(DEFAULT_MAX_STEERING) +
+      ",\"angleTrim\":" + String(DEFAULT_ANGLE_TRIM) + "}}";
     server.send(200, "application/json", response);
   });
   server.on("/settings", HTTP_POST, handleSettings);
   server.onNotFound(handleNotFound);
   server.begin();
   updateStatusLed();
-
-  Serial.print("Receiver MAC: ");
-  Serial.println(WiFi.macAddress());
-  Serial.print("Wi-Fi network: ");
-  Serial.println(WIFI_AP_SSID);
-  Serial.print("Wi-Fi password: ");
-  Serial.println(WIFI_AP_PASSWORD);
-  Serial.print("Control page: http://");
-  Serial.println(WiFi.softAPIP());
-  Serial.println("Receiver ready");
+  receiverReady = true;
+  serialWasConnected = false;  // Print the info now if a monitor is already open.
+  serviceSerial();
 }
 
 void loop() {
   server.handleClient();
   updateStatusLed();
+  serviceSerial();
   if (hasActiveCommand &&
       static_cast<uint32_t>(millis() - lastCommandMs) > COMMAND_TIMEOUT_MS) {
     stopCar();
@@ -426,8 +761,12 @@ void setMotor(int16_t throttle) {
     return;
   }
 
+  // Any non-zero throttle starts at the deadzone (where the motor begins to
+  // turn) and rises linearly to the maximum speed at full throttle.
   const int32_t requestedSpeed = abs(static_cast<int>(throttle));
-  const int32_t scaledSpeed = (requestedSpeed * settings.maxSpeed) / 1000;
+  const int32_t minimumSpeed = min(settings.throttleDeadzone, settings.maxSpeed);
+  const int32_t scaledSpeed = minimumSpeed +
+    (requestedSpeed * (settings.maxSpeed - minimumSpeed)) / 1000;
   const int32_t speed = constrain(
     scaledSpeed + settings.speedTrim,
     0,
@@ -533,10 +872,12 @@ void handleSettings() {
 
   long maxSpeed;
   long speedTrim;
+  long throttleDeadzone;
   long maxSteering;
   long angleTrim;
   if (!parseRequestInt("maxSpeed", 0, 1000, maxSpeed) ||
       !parseRequestInt("speedTrim", -250, 250, speedTrim) ||
+      !parseRequestInt("throttleDeadzone", 0, 900, throttleDeadzone) ||
       !parseRequestInt("maxSteering", 0, 1000, maxSteering) ||
       !parseRequestInt("angleTrim", -500, 500, angleTrim)) {
     server.send(400, "text/plain", "Invalid settings values");
@@ -546,16 +887,18 @@ void handleSettings() {
   const bool saved =
     preferences.putInt("maxSpeed", static_cast<int>(maxSpeed)) == sizeof(int) &&
     preferences.putInt("speedTrim", static_cast<int>(speedTrim)) == sizeof(int) &&
+    preferences.putInt("throttleDz", static_cast<int>(throttleDeadzone)) == sizeof(int) &&
     preferences.putInt("maxSteering", static_cast<int>(maxSteering)) == sizeof(int) &&
     preferences.putInt("angleTrim", static_cast<int>(angleTrim)) == sizeof(int);
   if (!saved) {
-    Serial.println("Could not save receiver settings");
+    logLine("Could not save receiver settings");
     server.send(500, "text/plain", "Could not save settings");
     return;
   }
 
   settings.maxSpeed = static_cast<int>(maxSpeed);
   settings.speedTrim = static_cast<int>(speedTrim);
+  settings.throttleDeadzone = static_cast<int>(throttleDeadzone);
   settings.maxSteering = static_cast<int>(maxSteering);
   settings.angleTrim = static_cast<int>(angleTrim);
   if (hasActiveCommand) {
